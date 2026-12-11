@@ -1,34 +1,55 @@
 # wordle_entropy_bot.py
 #
-# Entropy-based Wordle solver.
+# Search-based Wordle solver, guided by entropy.
 #
-# This is a separate solver from the frequency-based bot.
-# It uses information theory to choose guesses:
+# Each guess is chosen to minimize the EXPECTED NUMBER OF GUESSES
+# needed to finish the game, computed exactly by a memoized
+# recursive search:
 #
-#     H(G) = -sum(p_i * log2(p_i))
+#     cost(pool) = 1 + sum over feedback buckets b (except all-green)
+#                      of  |b| / |pool| * cost(b)
 #
-# where each p_i is the probability of receiving a particular
-# feedback pattern from guess G.
+# Searching every legal guess at every node would be far too slow,
+# so entropy is used to shortlist candidates:
 #
-# With no prior information, every remaining answer is treated
-# as equally likely. Therefore:
+#     H(G) = -sum(p_i * log2(p_i)),  p_i = bucket_size_i / pool_size
 #
-#     p_i = bucket_size_i / number_of_remaining_answers
+# At each state only the top SEARCH_WIDTH guesses by entropy, plus
+# the top SEARCH_WIDTH remaining answers (which can win outright),
+# are searched in full. Entropy alone is a good proxy, but it
+# ignores how easy the resulting buckets are to finish off; the
+# search measures that directly.
 #
-# The best guess is the one with the highest expected information gain.
-#
-# The solver can use a legal guess that is NOT currently a possible
-# answer if that guess gives better information.
+# Speed comes from two things:
+#   1. A precomputed feedback matrix: the pattern for every
+#      (answer, guess) pair, encoded as one byte (base 3, 0..242).
+#      Built once with numpy and cached in data/ on disk.
+#   2. Memoization shared across every bot instance: the policy is
+#      deterministic, so a given set of remaining answers always
+#      gets the same guess. An evaluation over all answers only
+#      ever solves each distinct state once.
 
-import json
+import hashlib
 import math
 import os
 import sys
 
+import numpy as np
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+DATA_DIR = os.path.join(HERE, "..", "data")
+
 # Allow us to import wordle.py
-sys.path.append("../wordle")
+sys.path.append(os.path.join(HERE, "..", "wordle"))
 
 from wordle import Wordle
+
+
+# How many entropy-ranked candidates to search in full at each state.
+# Larger = better play, slower first evaluation.
+SEARCH_WIDTH = 10
+
+ALL_GREEN = 242
 
 
 def load_words(filename):
@@ -50,286 +71,400 @@ def load_words(filename):
     return words
 
 
+def build_pattern_matrix(answers, guesses):
+    """
+    Return a (len(answers), len(guesses)) uint8 matrix whose entry
+    [a, g] is the feedback guess g gets against answer a, encoded
+    as sum(digit_i * 3^(4-i)) with 0 = gray, 1 = yellow, 2 = green.
+
+    Repeated letters follow the real Wordle rules: greens are
+    assigned first, then yellows left to right, each consuming one
+    unmatched copy of the letter in the answer.
+    """
+
+    G = np.array([[ord(c) for c in w] for w in guesses], dtype=np.uint8)
+    A = np.array([[ord(c) for c in w] for w in answers], dtype=np.uint8)
+
+    powers = np.array([81, 27, 9, 3, 1], dtype=np.uint16)
+    out = np.empty((len(A), len(G)), dtype=np.uint8)
+
+    chunk = 1000
+
+    for start in range(0, len(G), chunk):
+
+        g = G[None, start:start + chunk, :]     # (1, g, 5)
+        a = A[:, None, :]                       # (a, 1, 5)
+
+        green = g == a                          # (a, g, 5)
+        code = green.astype(np.uint16) * 2
+
+        for i in range(5):
+
+            letter = g[:, :, i:i + 1]           # (1, g, 1)
+
+            # Copies of this letter in the answer not already
+            # matched by a green.
+            available = ((a == letter) & ~green).sum(-1)
+
+            # Copies of this letter earlier in the guess that were
+            # not green, and so have already claimed a yellow.
+            used = np.zeros_like(available)
+
+            for j in range(i):
+                used += (g[:, :, j] == g[:, :, i]) & ~green[:, :, j]
+
+            code[:, :, i] += ~green[:, :, i] & (available > used)
+
+        out[:, start:start + chunk] = (code * powers).sum(-1)
+
+    return out
+
+
+def encode_pattern(feedback):
+
+    value = 0
+
+    for digit in feedback:
+        value = value * 3 + int(digit)
+
+    return value
+
+
 class WordleEntropyBot:
 
-    def __init__(self):
+    # Shared across all instances: word lists, matrix, search memo.
+    _shared = None
+    _memo = {}
 
-        # All possible answers
-        self.answers = load_words("../data/answers.txt")
+    @classmethod
+    def _load_shared(cls):
 
-        # All legal guesses
-        self.guesses = load_words("../data/guesses.txt")
+        if cls._shared is not None:
+            return cls._shared
+
+        answers = load_words(os.path.join(DATA_DIR, "answers.txt"))
+        guesses = load_words(os.path.join(DATA_DIR, "guesses.txt"))
 
         # Make sure every possible answer is also available
         # as a guess.
-        self.guesses = list(dict.fromkeys(
-            self.guesses + self.answers
-        ))
+        guesses = list(dict.fromkeys(guesses + answers))
 
-        # At the beginning, every answer is possible
-        self.possible_answers = self.answers.copy()
+        guess_index = {word: i for i, word in enumerate(guesses)}
+
+        # Cache the matrix on disk, keyed by the word lists so a
+        # change to either list rebuilds it.
+        digest = hashlib.sha1(
+            ("\n".join(answers) + "|" + "\n".join(guesses)).encode()
+        ).hexdigest()[:12]
+
+        cache_path = os.path.join(
+            DATA_DIR,
+            "pattern_matrix_{}.npy".format(digest)
+        )
+
+        if os.path.exists(cache_path):
+            matrix = np.load(cache_path)
+        else:
+            matrix = build_pattern_matrix(answers, guesses)
+            np.save(cache_path, matrix)
+
+        # k*log2(k) - (k-1)*log2(k-1), used to sum c*log2(c) over
+        # buckets from sorted runs (see _split_stats).
+        k = np.arange(len(answers) + 2, dtype=np.float64)
+        klogk = np.zeros_like(k)
+        klogk[1:] = k[1:] * np.log2(k[1:])
+        log_step = np.zeros_like(k)
+        log_step[1:] = klogk[1:] - klogk[:-1]
+
+        cls._shared = {
+            "answers": answers,
+            "guesses": guesses,
+            "guess_index": guess_index,
+            "answer_index": {word: i for i, word in enumerate(answers)},
+            # guess index of each answer
+            "answer_guess": np.array([guess_index[w] for w in answers]),
+            "matrix": matrix,
+            "log_step": log_step,
+        }
+
+        return cls._shared
+
+    def __init__(self):
+
+        shared = self._load_shared()
+
+        self.answers = shared["answers"]
+        self.guesses = shared["guesses"]
+
+        self._guess_index = shared["guess_index"]
+        self._answer_index = shared["answer_index"]
+        self._answer_guess = shared["answer_guess"]
+        self._matrix = shared["matrix"]
+        self._log_step = shared["log_step"]
+
+        # Indices (into self.answers) of the answers still possible,
+        # always kept sorted.
+        self._pool = np.arange(len(self.answers))
 
         self.turns_used = 0
 
         self.opening_guess = "salet"
 
-        # Shared across every WordleEntropyBot instance, not just
-        # this one. evaluate_word() creates a fresh bot per answer,
-        # but the opener is fixed, so there are at most 243 distinct
-        # turn-2 states (one per feedback pattern from the opener) --
-        # and with 3209 answers, each state recurs roughly 13 times
-        # on average. Caching by the pool itself (not by individual
-        # guess/answer pairs) means the second, third, ... occurrence
-        # of the same state across DIFFERENT games can skip the
-        # search entirely instead of recomputing it from scratch.
-        if not hasattr(WordleEntropyBot, "_stats_cache"):
-            WordleEntropyBot._stats_cache = {}
+    # ----------------------------------------------------------
+    # State
+    # ----------------------------------------------------------
 
-        # Precomputed best turn-2 guesses, loaded once and shared
-        # across every instance. See precompute_turn2.py -- it
-        # picks each turn-2 state's guess by actually simulating
-        # full games (real average guesses to finish), not just
-        # by entropy, which is a good but imperfect proxy for
-        # that. Falls back to the live entropy search if the
-        # table hasn't been generated yet, so the bot still works
-        # without it.
-        if not hasattr(WordleEntropyBot, "_turn2_lookahead"):
-            WordleEntropyBot._turn2_lookahead = self._load_turn2_lookahead()
+    @property
+    def possible_answers(self):
+        """
+        The current list of possible answers.
+        """
 
-        # The exact feedback pattern the opener produced, recorded
-        # by update() -- this is what identifies which turn-2
-        # state we're in, for the lookahead table lookup.
-        self.turn1_pattern = None
+        return [self.answers[i] for i in self._pool]
 
-    @staticmethod
-    def _load_turn2_lookahead(path="turn2_lookahead.json"):
+    @possible_answers.setter
+    def possible_answers(self, words):
 
-        if not os.path.exists(path):
-            return {}
+        self._pool = np.array(
+            sorted(self._answer_index[w] for w in words),
+            dtype=np.int64
+        )
 
-        try:
-            with open(path, "r") as f:
-                data = json.load(f)
-            return data.get("states", {})
-        except (OSError, ValueError):
-            return {}
+    def get_possible_answers(self):
+
+        return self.possible_answers
 
     def update(self, guess, feedback):
         """
         Remove answers that are inconsistent with the feedback.
         """
 
-        if self.turns_used == 0:
-            self.turn1_pattern = tuple(feedback)
+        code = encode_pattern(feedback)
 
-        remaining_answers = []
+        g = self._guess_index.get(guess)
 
-        for answer in self.possible_answers:
+        if g is not None:
+            patterns = self._matrix[self._pool, g]
+        else:
+            patterns = np.array([
+                encode_pattern(self.get_feedback_pattern(guess, self.answers[a]))
+                for a in self._pool
+            ])
 
-            expected_feedback = self.get_feedback_pattern(
-                guess,
-                answer
-            )
-
-            if list(expected_feedback) == list(feedback):
-                remaining_answers.append(answer)
-
-        self.possible_answers = remaining_answers
+        self._pool = self._pool[patterns == code]
 
         self.turns_used += 1
 
-    def get_possible_answers(self):
+    # ----------------------------------------------------------
+    # Scoring
+    # ----------------------------------------------------------
+
+    def _split_stats(self, pool):
         """
-        Return the current list of possible answers.
-        """
+        For every legal guess, how it would split pool.
 
-        return self.possible_answers
+        Returns (entropy, sum_squared) arrays over all guesses,
+        where sum_squared = sum(bucket_size^2), so that
+        expected remaining = sum_squared / len(pool).
 
-    def get_guess_stats(self, guess, pool_key):
-        """
-        Compute both the entropy and the expected number of
-        remaining candidates for a guess in a single pass over
-        the possible answers, instead of two separate sweeps.
-
-        pool_key identifies the current possible_answers state
-        (see choose_guess). Only turn 2 passes a real pool_key --
-        with a fixed opener there are at most 243 distinct turn-2
-        states shared across all 3209 games, so caching those
-        specifically gives most of the reuse benefit while keeping
-        the cache small. Later turns have far more varied, less
-        reused states, so they pass pool_key=None and skip caching
-        entirely rather than growing the cache for little payoff.
-
-        Entropy:
-            H = -sum(p * log2(p)) where p = bucket_size / total
-
-        Expected remaining:
-            E[remaining] = sum(bucket_size^2) / total
+        Sorts each guess's patterns so equal patterns form runs.
+        The k-th element of a run (k = 1, 2, ...) adds
+        k*log2(k) - (k-1)*log2(k-1) to sum(c*log2(c)) and 2k-1 to
+        sum(c^2); summed over a run of length c these telescope to
+        c*log2(c) and c^2. This avoids building a 243-wide
+        histogram for every one of the ~15,000 guesses.
         """
 
-        use_cache = pool_key is not None
-        cache_key = (guess, pool_key)
+        n = len(pool)
 
-        if use_cache and cache_key in WordleEntropyBot._stats_cache:
-            return WordleEntropyBot._stats_cache[cache_key]
+        patterns = np.sort(self._matrix[pool], axis=0)      # (n, G)
 
-        total = len(self.possible_answers)
+        rows = np.arange(n, dtype=np.int32)[:, None]
 
-        if total <= 1:
-            result = (0.0, 0.0)
-            if use_cache:
-                WordleEntropyBot._stats_cache[cache_key] = result
-            return result
+        new_run = np.empty(patterns.shape, dtype=bool)
+        new_run[0] = True
+        new_run[1:] = patterns[1:] != patterns[:-1]
 
-        counts = {}
+        run_start = np.maximum.accumulate(
+            np.where(new_run, rows, 0),
+            axis=0
+        )
 
-        for answer in self.possible_answers:
+        k = rows - run_start + 1
 
-            pattern = self.get_feedback_pattern(
-                guess,
-                answer
-            )
+        sum_clogc = self._log_step[k].sum(axis=0)
+        sum_squared = (2 * k - 1).sum(axis=0)
 
-            if pattern not in counts:
-                counts[pattern] = 0
+        entropy = math.log2(n) - sum_clogc / n
 
-            counts[pattern] += 1
+        return entropy, sum_squared
 
-        entropy = 0.0
-        sum_squared = 0
+    def get_guess_stats(self, guess, pool_key=None):
+        """
+        Entropy and expected number of remaining answers for one
+        guess against the current possible answers.
 
-        for count in counts.values():
+        pool_key is accepted for backward compatibility and ignored
+        (precompute_turn2.py still passes it).
+        """
 
-            probability = count / total
+        n = len(self._pool)
 
-            entropy -= probability * math.log2(probability)
+        if n <= 1:
+            return 0.0, 0.0
 
-            sum_squared += count * count
+        patterns = self._matrix[self._pool, self._guess_index[guess]]
 
-        expected_remaining = sum_squared / total
+        counts = np.bincount(patterns, minlength=243)
+        counts = counts[counts > 0]
 
-        result = (entropy, expected_remaining)
+        p = counts / n
 
-        if use_cache:
-            WordleEntropyBot._stats_cache[cache_key] = result
+        entropy = float(-(p * np.log2(p)).sum())
+        expected_remaining = float((counts * counts).sum() / n)
 
-        return result
+        return entropy, expected_remaining
+
+    # ----------------------------------------------------------
+    # Search
+    # ----------------------------------------------------------
+
+    def _candidates(self, pool):
+        """
+        Shortlist guesses for pool: the top SEARCH_WIDTH by entropy
+        over all legal guesses, then the top SEARCH_WIDTH among the
+        remaining answers themselves.
+
+        Ranking: higher entropy, then lower expected remaining,
+        then prefer a possible answer, then word-list order.
+        """
+
+        entropy, sum_squared = self._split_stats(pool)
+
+        in_pool = np.zeros(len(self.guesses), dtype=bool)
+        in_pool[self._answer_guess[pool]] = True
+
+        order = np.lexsort((
+            np.arange(len(self.guesses)),
+            ~in_pool,
+            sum_squared,
+            -np.round(entropy, 9),
+        ))
+
+        # Guesses that don't split the pool at all are useless
+        # unless they might be the answer.
+        useful = (entropy > 1e-9) | in_pool
+
+        order = order[useful[order]]
+
+        top = order[:SEARCH_WIDTH]
+        top_answers = order[in_pool[order]][:SEARCH_WIDTH]
+
+        return list(dict.fromkeys(list(top) + list(top_answers)))
+
+    def _partition(self, pool, guess):
+        """
+        Split pool by the feedback guess would get. Returns a list
+        of (pattern, sub_pool), sub_pools sorted.
+        """
+
+        patterns = self._matrix[pool, guess]
+
+        order = np.argsort(patterns, kind="stable")
+
+        patterns = patterns[order]
+        pool = pool[order]
+
+        cuts = np.flatnonzero(patterns[1:] != patterns[:-1]) + 1
+
+        return [
+            (int(patterns[s]), np.sort(sub))
+            for s, sub in zip(np.r_[0, cuts], np.split(pool, cuts))
+        ]
+
+    @staticmethod
+    def _lower_bound(size):
+        """
+        Lowest possible expected guesses for a pool of this size:
+        at best, one guess wins 1/size of the time and every other
+        answer is found on the very next guess.
+        """
+
+        return (2 * size - 1) / size
+
+    def _best(self, pool):
+        """
+        Return (expected guesses to finish, guess index) for pool,
+        counting the guess about to be made. Memoized.
+        """
+
+        n = len(pool)
+
+        if n <= 2:
+            return self._lower_bound(n), int(self._answer_guess[pool[0]])
+
+        key = pool.tobytes()
+
+        cached = WordleEntropyBot._memo.get(key)
+
+        if cached is not None:
+            return cached
+
+        best = (math.inf, None)
+
+        for guess in self._candidates(pool):
+
+            buckets = [
+                sub
+                for pattern, sub in self._partition(pool, guess)
+                if pattern != ALL_GREEN
+            ]
+
+            # Start from a lower bound for every bucket and replace
+            # each with its exact cost, biggest first, stopping as
+            # soon as this guess can't beat the best one so far.
+            buckets.sort(key=len, reverse=True)
+
+            cost = 1 + sum(len(b) * self._lower_bound(len(b)) for b in buckets) / n
+
+            for sub in buckets:
+
+                if cost >= best[0] - 1e-12:
+                    break
+
+                exact = self._best(sub)[0]
+                cost += len(sub) * (exact - self._lower_bound(len(sub))) / n
+
+            if cost < best[0] - 1e-12:
+                best = (cost, int(guess))
+
+        WordleEntropyBot._memo[key] = best
+
+        return best
 
     def choose_guess(self):
         """
-        Choose the guess with maximum entropy.
+        Choose the guess that minimizes the expected number of
+        guesses to finish (see the module comment).
 
-        Turn 1 always plays the precomputed opener (see
-        self.opening_guess) since the full answer pool is
-        identical at the start of every game.
-
-        Later turns: search every legal guess (self.guesses
-        already includes every possible answer too, so this
-        always considers real answers as well as pure probes).
-        Turn 2 specifically first checks a precomputed lookahead
-        table (see precompute_turn2.py) that picks each turn-2
-        state's guess by real game simulation rather than just
-        entropy -- entropy is a good proxy for how well a guess
-        splits the field, but doesn't account for how easy the
-        RESULTING buckets are to finish off, which is what
-        actually determines total guesses. Falls back to the
-        live entropy search (still cached across instances) if
-        the table doesn't have an entry for this exact state.
-
-        Tie-breaking:
-            1. Higher entropy
-            2. Lower expected number of remaining answers
-            3. Prefer a word that is itself a possible answer
+        Turn 1 always plays the fixed opener, since the full answer
+        pool is identical at the start of every game.
 
         If only one answer remains, simply play it.
         """
 
-        if not self.possible_answers:
+        if len(self._pool) == 0:
             return None
 
-        if len(self.possible_answers) == 1:
-            return self.possible_answers[0]
+        if len(self._pool) == 1:
+            return self.answers[self._pool[0]]
 
         if self.turns_used == 0:
             return self.opening_guess
 
-        if self.turns_used == 1 and self.turn1_pattern is not None:
+        _, guess = self._best(self._pool)
 
-            key = ",".join(str(value) for value in self.turn1_pattern)
-
-            entry = WordleEntropyBot._turn2_lookahead.get(key)
-
-            if entry is not None:
-                return entry["guess"]
-
-        pool_key = frozenset(self.possible_answers) if self.turns_used == 1 else None
-
-        best = self._scan(self.guesses, pool_key)
-
-        return best[0]
-
-    def _scan(self, pool, pool_key):
-        """
-        Search a pool of candidate guesses and return whichever
-        one wins under the tie-break rules, as
-        (word, entropy, expected_remaining, is_answer).
-        """
-
-        possible_set = set(self.possible_answers)
-
-        best = None
-
-        for word in pool:
-
-            entropy, expected_remaining = self.get_guess_stats(
-                word,
-                pool_key
-            )
-
-            candidate = (
-                word,
-                entropy,
-                expected_remaining,
-                word in possible_set
-            )
-
-            if best is None:
-                best = candidate
-            else:
-                best = self._better(best, candidate)
-
-        return best
-
-    def _better(self, a, b):
-        """
-        Given two (word, entropy, expected_remaining, is_answer)
-        tuples, return whichever wins under the same tie-break
-        rules choose_guess has always used:
-
-            1. Higher entropy
-            2. Lower expected number of remaining answers
-            3. Prefer a word that is itself a possible answer
-        """
-
-        _, a_entropy, a_expected, a_is_answer = a
-        _, b_entropy, b_expected, b_is_answer = b
-
-        if b_entropy > a_entropy + 1e-12:
-            return b
-
-        if a_entropy > b_entropy + 1e-12:
-            return a
-
-        if b_expected < a_expected - 1e-12:
-            return b
-
-        if a_expected < b_expected - 1e-12:
-            return a
-
-        if b_is_answer and not a_is_answer:
-            return b
-
-        return a
+        return self.guesses[guess]
 
     def get_feedback_pattern(self, guess, answer):
         """
@@ -403,8 +538,7 @@ if __name__ == "__main__":
         )
 
         if guess is not None and bot.turns_used > 0:
-            pool_key = frozenset(bot.possible_answers) if bot.turns_used == 1 else None
-            entropy, _ = bot.get_guess_stats(guess, pool_key)
+            entropy, _ = bot.get_guess_stats(guess)
             print(
                 "Information entropy:",
                 round(entropy, 4),

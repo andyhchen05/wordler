@@ -15,13 +15,15 @@
 #   - maximum guesses used
 #   - words that were not solved within 6 guesses
 
+import os
 import statistics
 import sys
 import time
 
-# Allow us to import wordle_entropy_bot.py
-sys.path.append("../wordle")
-sys.path.append("../solvers")
+# Allow us to import wordler_v2.py from any working directory
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.append(os.path.join(HERE, "..", "wordle"))
+sys.path.append(os.path.join(HERE, "..", "solvers"))
 
 from wordler_v2 import WordleEntropyBot
 
