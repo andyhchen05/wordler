@@ -32,17 +32,11 @@
 import hashlib
 import math
 import os
-import sys
 
 import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(HERE, "..", "data")
-
-# Allow us to import wordle.py
-sys.path.append(os.path.join(HERE, "..", "wordle"))
-
-from wordle import Wordle
 
 
 # How many entropy-ranked candidates to search in full at each state.
@@ -299,13 +293,10 @@ class WordleEntropyBot:
 
         return entropy, sum_squared
 
-    def get_guess_stats(self, guess, pool_key=None):
+    def get_guess_stats(self, guess):
         """
         Entropy and expected number of remaining answers for one
         guess against the current possible answers.
-
-        pool_key is accepted for backward compatibility and ignored
-        (precompute_turn2.py still passes it).
         """
 
         n = len(self._pool)
