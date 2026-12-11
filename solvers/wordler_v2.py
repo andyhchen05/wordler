@@ -202,7 +202,7 @@ class WordleEntropyBot:
 
         self.turns_used = 0
 
-        self.opening_guess = "salet"
+        self.opening_guess = "tarse"
 
     # ----------------------------------------------------------
     # State
